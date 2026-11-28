@@ -5,6 +5,8 @@
 //! [`MappedCheckpoint`] memory-maps the file and uploads packed dtypes
 //! (BF16, U8, F8_E4M3, F32) without expanding them to FP32. The upload
 //! stages those bytes; it does not keep a second decoded matrix.
+//! [`MappedCheckpoint::read_f32`] widens BF16 to f32 on the host, exactly, for
+//! callers that pack their own f32 slabs.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -154,6 +156,25 @@ impl MappedCheckpoint {
         Ok(self.bytes(tensor))
     }
 
+    /// One tensor's values as f32, in stored order. F32 is copied. A BF16 value is
+    /// the high half of an f32, so widening it is exact. Dtypes that need a scale
+    /// to mean anything (U8 codes, F8_E4M3) are refused.
+    pub fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let tensor = self.get(name)?;
+        let bytes = self.bytes(tensor);
+        match tensor.dtype.as_str() {
+            "F32" => Ok(bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()),
+            "BF16" => Ok(bytes
+                .chunks_exact(2)
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect()),
+            other => bail!("`{name}` is {other}; only F32 and BF16 read as f32"),
+        }
+    }
+
     /// Upload one tensor in its stored dtype. F32 stays 4 bytes per element,
     /// BF16 stays 2, and U8 / F8_E4M3 stay 1.
     pub fn upload(&self, runtime: &Runtime, name: &str) -> Result<Tensor> {
@@ -250,6 +271,43 @@ mod tests {
         assert_eq!(mapped.bytes_named("experts.scale").unwrap(), &scales);
         assert_eq!(mapped.get("experts.scale").unwrap().dtype, "F8_E4M3");
         assert_eq!(mapped.bytes_named("bias").unwrap().len(), 8);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_f32_widens_bf16_exactly() {
+        // 1.0, -2.0, 0.15625, the BF16 nearest 1/3, +inf, and the smallest subnormal.
+        let bits: [u16; 6] = [0x3f80, 0xc000, 0x3e20, 0x3eab, 0x7f80, 0x0001];
+        let bf16: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let f32s = [0.5f32, -0.25];
+        let codes = [7u8, 9];
+        let views = [
+            (
+                "w.bf16",
+                TensorView::new(Dtype::BF16, vec![2, 3], &bf16).unwrap(),
+            ),
+            (
+                "w.f32",
+                TensorView::new(Dtype::F32, vec![2], bytemuck::cast_slice(&f32s)).unwrap(),
+            ),
+            (
+                "w.codes",
+                TensorView::new(Dtype::U8, vec![2], &codes).unwrap(),
+            ),
+        ];
+        let bytes = serialize(views, None).unwrap();
+        let path = std::env::temp_dir().join("ammon-read-f32-test.safetensors");
+        std::fs::write(&path, &bytes).unwrap();
+        let mapped = MappedCheckpoint::open(&path).unwrap();
+        let widened = mapped.read_f32("w.bf16").unwrap();
+        assert_eq!(widened[..3], [1.0, -2.0, 0.15625]);
+        assert_eq!(widened[3], f32::from_bits(0x3eab_0000));
+        assert!((widened[3] - 1.0 / 3.0).abs() < 2e-3);
+        assert_eq!(widened[4], f32::INFINITY);
+        assert_eq!(widened[5].to_bits(), 0x0001_0000);
+        assert_eq!(mapped.read_f32("w.f32").unwrap(), f32s);
+        let err = mapped.read_f32("w.codes").unwrap_err();
+        assert!(err.to_string().contains("U8"), "{err}");
         let _ = std::fs::remove_file(&path);
     }
 }

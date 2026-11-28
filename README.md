@@ -9,6 +9,7 @@ Ammon is not a training framework and not a specific model. It sits between Gold
 - GPU kernels: embedding, RMSNorm, RoPE, attention, SwiGLU, pos-strided cache GEMV, per-head L2 clip, softcap, sigmoid gate, softcapped SwiGLU, one-token causal depthwise convolution, ring or full KV cache, relative-bias decode attention, routed experts (top-k on device), depth mix over the block tape
 - Recordable modules that own the scratch their dispatches bind (`CausalAttentionBlock`, `SwiGluBlock`, `KvCache`, `RmsNorm`, `Softcap`, `SigmoidGate`, `SoftcappedSwiGlu`, `ShortConv`, `DynamicShortConv`, `DecodeAttention`, `DecodeLayerState`, `DecodeMoe`, `DepthRunner`) and kernel-only modules (`Embedding`, `Linear`, `HeadL2Clip`, `DepthMix`)
 - Weight view structs (`CausalAttentionBlockWeights`, `SwiGluBlockWeights`); packed checkpoints stay in architecture crates
+- A name-free safetensors reader (`checkpoint::MappedCheckpoint`): uploads in the stored dtype, or `read_f32` widens F32 and BF16 tensors to host f32 exactly
 - Prepared kernels cached per Goldy runtime (not part of the architecture-crate API)
 - Re-exported Goldy tensor kernels: residual `add` and semantic `matmul` (`TensorKernels`)
 - `DecodeStep { token, position }` control parcel (`DecodeStep::parcel`, `DecodeStep::deposit_target`)
