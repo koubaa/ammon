@@ -274,7 +274,6 @@ fn matches_reference(spec: &Spec, w: &Weights<'_>, steps: &[Step<'_>], fusion: b
         // describe reassociated sums, so they fuse only under relaxed arithmetic; the
         // cache store is exact.
         let relaxed = inference_arithmetic_policy().unwrap() == ArithmeticPolicy::Relaxed;
-        let logged = spec.log.is_some_and(|log| log.alpha != 0.0);
         let clips: usize = report
             .regions
             .iter()
@@ -287,15 +286,11 @@ fn matches_reference(spec: &Spec, w: &Weights<'_>, steps: &[Step<'_>], fusion: b
                     .count()
             })
             .sum();
-        // Metal cannot realize the reduction order of the native projection that
-        // feeds an unscaled relative clip, so that clip stays a dispatch of its own.
-        let metal = device.backend_type() == goldy::BackendType::Metal;
-        let expected = match (relaxed, metal && !logged) {
-            (false, _) => 0,
-            (true, true) => 2,
-            (true, false) => 3,
-        };
-        assert_eq!(clips, expected, "fused clips: {report:?}");
+        assert_eq!(
+            clips,
+            if relaxed { 3 } else { 0 },
+            "fused clips: {report:?}"
+        );
         assert_eq!(
             fused("relative_attention_combine"),
             relaxed,
