@@ -15,7 +15,7 @@ use crate::decode_ops::{
 };
 use crate::depth::{DepthCopyRowsKernel, DepthMixKernel, DepthStoreKernel};
 use crate::kernels::{
-    AttentionCombineKernel, AttentionPartialKernel, CacheStoreKernel, EmbedKernel,
+    AttentionCombineKernel, AttentionPartialKernel, CacheStoreKernel, EmbedBf16Kernel, EmbedKernel,
     RmsnormInplaceKernel, RmsnormKernel, RmsnormUnweightedInplaceKernel, RmsnormUnweightedKernel,
     RopeStoreKernel, SwigluKernel, TensorKernels, ATTENTION_MAX_HEAD, ATTENTION_MAX_SPLITS,
     ATTENTION_SPLIT,
@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// Prepared kernels for one runtime. Used while recording; schemes intern the pipelines.
 pub(crate) struct Blocks {
     embed: EmbedKernel,
+    embed_bf16: EmbedBf16Kernel,
     #[allow(dead_code)]
     rmsnorm: RmsnormKernel,
     #[allow(dead_code)]
@@ -111,6 +112,7 @@ impl Blocks {
     fn prepare(runtime: &Runtime) -> anyhow::Result<Self> {
         Ok(Self {
             embed: EmbedKernel::prepare(runtime).context("prepare embed kernel")?,
+            embed_bf16: EmbedBf16Kernel::prepare(runtime).context("prepare embed_bf16 kernel")?,
             rmsnorm: RmsnormKernel::prepare(runtime).context("prepare rmsnorm kernel")?,
             rmsnorm_inplace: RmsnormInplaceKernel::prepare(runtime)
                 .context("prepare rmsnorm_inplace kernel")?,
@@ -154,7 +156,7 @@ impl Blocks {
         })
     }
 
-    /// Token-row gather into `x`.
+    /// Token-row gather into `x` from an F32 or packed BF16 `[vocab, dim]` table.
     pub(crate) fn record_embed(
         &self,
         scheme: &mut Scheme,
@@ -162,9 +164,43 @@ impl Blocks {
         step: &Buffer,
         x: TensorView<'_>,
     ) -> Result<(), GoldyError> {
-        self.embed
-            .record(scheme, "embed", table, step, x)?
-            .over_tensor(&x);
+        match table.dtype() {
+            TensorDType::F32 => {
+                self.embed
+                    .record(scheme, "embed", table, step, x)?
+                    .over_tensor(&x);
+            }
+            TensorDType::BF16 => {
+                let shape = table.shape();
+                if shape.rank() != 2 || shape.dim(1)? != x.numel_u32() || !table.is_contiguous() {
+                    return Err(GoldyError::Validation(
+                        "embed: a BF16 table is a packed [vocab, dim] matrix with dim = x.len()"
+                            .into(),
+                    ));
+                }
+                let end = table.storage_offset() + table.numel()?;
+                let base = u32::try_from(table.storage_offset())
+                    .ok()
+                    .filter(|_| end <= u64::from(u32::MAX))
+                    .ok_or_else(|| {
+                        GoldyError::Validation(
+                            "embed: the BF16 table does not fit a u32 element index".into(),
+                        )
+                    })?;
+                let words = table.try_buffer().ok_or_else(|| {
+                    GoldyError::Validation("embed: a BF16 table lives in a buffer".into())
+                })?;
+                self.embed_bf16
+                    .record(scheme, "embed_bf16", words, step, x, base)?
+                    .over_tensor(&x);
+            }
+            other => {
+                return Err(GoldyError::Validation(format!(
+                    "embed: table dtype {} is not F32 or BF16",
+                    other.name()
+                )))
+            }
+        }
         Ok(())
     }
 
@@ -286,9 +322,9 @@ impl Blocks {
 
         self.norm(scheme, sites.x, Some(sites.rms), xb, sites.eps)?;
         self.tensors
-            .matmul_into(scheme, "wq", sites.wq, xb, q_flat)?;
-        self.tensors.matmul_into(scheme, "wk", sites.wk, xb, proj)?;
-        self.tensors.matmul_into(scheme, "wv", sites.wv, xb, v)?;
+            .linear_into(scheme, "wq", sites.wq, xb, q_flat)?;
+        self.tensors.linear_into(scheme, "wk", sites.wk, xb, proj)?;
+        self.tensors.linear_into(scheme, "wv", sites.wv, xb, v)?;
         self.rope_store
             .record(
                 scheme,
@@ -317,7 +353,7 @@ impl Blocks {
         self.attention_combine
             .record(scheme, "attn_combine", partial, xb_heads, sites.step)?
             .groups([q_heads, 1, 1]);
-        self.tensors.matmul_into(scheme, "wo", sites.wo, xb, xb2)?;
+        self.tensors.linear_into(scheme, "wo", sites.wo, xb, xb2)?;
         self.tensors
             .add_into(scheme, "residual", sites.x, xb2, sites.x)?;
         Ok(())
@@ -337,10 +373,10 @@ impl Blocks {
         let hb2 = scheme.temporary_tensor(TensorShape::vector(inter), f)?;
 
         self.norm(scheme, sites.x, Some(sites.rms), xb, sites.eps)?;
-        self.tensors.matmul_into(scheme, "w1", sites.w1, xb, hb)?;
-        self.tensors.matmul_into(scheme, "w3", sites.w3, xb, hb2)?;
+        self.tensors.linear_into(scheme, "w1", sites.w1, xb, hb)?;
+        self.tensors.linear_into(scheme, "w3", sites.w3, xb, hb2)?;
         self.record_swiglu(scheme, hb, hb2)?;
-        self.tensors.matmul_into(scheme, "w2", sites.w2, hb, xb)?;
+        self.tensors.linear_into(scheme, "w2", sites.w2, hb, xb)?;
         self.tensors
             .add_into(scheme, "residual", sites.x, xb, sites.x)?;
         Ok(())
@@ -384,6 +420,7 @@ impl Blocks {
         self.tensors.recorder(scheme).copy("rms_inplace", tmp, x)
     }
 
+    /// `out = weight @ x`; `weight` is F32 or BF16.
     pub(crate) fn record_linear(
         &self,
         scheme: &mut Scheme,
@@ -392,20 +429,7 @@ impl Blocks {
         x: TensorView<'_>,
         out: TensorView<'_>,
     ) -> Result<(), GoldyError> {
-        self.tensors.matmul_into(scheme, label, weight, x, out)
-    }
-
-    pub(crate) fn record_linear_bf16(
-        &self,
-        scheme: &mut Scheme,
-        label: &str,
-        weight: TensorView<'_>,
-        x: TensorView<'_>,
-        out: TensorView<'_>,
-    ) -> Result<(), GoldyError> {
-        self.tensors
-            .recorder(scheme)
-            .matmul_bf16_into(label, weight, x, out)
+        self.tensors.linear_into(scheme, label, weight, x, out)
     }
 
     pub(crate) fn record_nvfp4_indexed(
