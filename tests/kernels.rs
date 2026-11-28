@@ -849,7 +849,7 @@ fn rope_store_matches_cpu_reference() {
         )
         .unwrap()
         .over_1d((q_heads * head / 2) as u32);
-    cpu_ref::rope(&mut q_host, &mut k_host, head, pos);
+    cpu_ref::rope(&mut q_host, &mut k_host, head, pos, DEFAULT_ROPE_THETA);
     cpu_ref::assert_close("rope q", &read_f32(&mut scheme, q.buffer()), &q_host);
     let k_out = read_f32(&mut scheme, k.buffer());
     let base = pos as usize * kv_dim;
@@ -858,51 +858,126 @@ fn rope_store_matches_cpu_reference() {
 }
 
 #[test]
-fn causal_attention_block_matches_cpu_reference() {
+fn rope_store_rotates_grouped_heads_at_configured_theta() {
     let device = runtime();
     let ctx = device.create_context().unwrap();
-    // Large enough that a dropped eps (the 1e-5 default) misses the reference.
-    let eps = 0.1;
-    let hidden = 8usize;
-    let q_heads = 2usize;
-    let kv_heads = 1usize;
-    let head = hidden / q_heads;
-    let seq = 16u32;
+    let (q_heads, kv_heads, head) = (9usize, 3usize, 8usize);
     let kv_dim = kv_heads * head;
-    let block =
+    let pos = 37u32;
+    let theta = 100_000.0_f32;
+    let q_init = cpu_ref::pseudo_random(q_heads * head, 52);
+    let k_init = cpu_ref::pseudo_random(kv_dim, 53);
+    let q = Tensor::from_f32(
+        &device,
+        TensorShape::matrix(q_heads as u32, head as u32),
+        &q_init,
+    )
+    .unwrap();
+    let k_proj = Tensor::from_f32(&device, TensorShape::vector(kv_dim as u32), &k_init).unwrap();
+    let k = Tensor::zeros(
+        &device,
+        TensorShape::from_dims(&[pos + 1, kv_heads as u32, head as u32]).unwrap(),
+        TensorDType::F32,
+    )
+    .unwrap();
+    let step = step_buf(&device, 0, pos);
+    let mut scheme = Scheme::new(&ctx);
+    RopeStoreKernel::prepare(&device)
+        .unwrap()
+        .record(
+            &mut scheme,
+            "rope_store",
+            q.view(),
+            k_proj.view(),
+            k.view(),
+            &step,
+            theta,
+        )
+        .unwrap()
+        .over_1d((q_heads * head / 2) as u32);
+    let (mut q_want, mut k_want) = (q_init.clone(), k_init.clone());
+    cpu_ref::rope(&mut q_want, &mut k_want, head, pos, theta);
+    let (mut q_default, mut k_default) = (q_init, k_init);
+    cpu_ref::rope(
+        &mut q_default,
+        &mut k_default,
+        head,
+        pos,
+        DEFAULT_ROPE_THETA,
+    );
+    assert!(
+        q_want
+            .iter()
+            .zip(&q_default)
+            .any(|(a, b)| (a - b).abs() > 1e-2),
+        "theta should matter at position {pos}"
+    );
+    cpu_ref::assert_close("rope q", &read_f32(&mut scheme, q.buffer()), &q_want);
+    let k_out = read_f32(&mut scheme, k.buffer());
+    let base = pos as usize * kv_dim;
+    cpu_ref::assert_close("rope k", &k_out[base..], &k_want);
+}
+
+/// Shape of one [`CausalAttentionBlock`] check against the CPU reference.
+struct BlockCase {
+    q_heads: usize,
+    kv_heads: usize,
+    head: usize,
+    seq: u32,
+    eps: f32,
+    theta: f32,
+    /// Scales Q and K weights so the scores stay in softmax's useful range.
+    qk_scale: f32,
+    /// Scales V and output weights so the residual stays near the input's size.
+    vo_scale: f32,
+    positions: Vec<u32>,
+}
+
+/// Decode `case.positions` in order through one block and the CPU reference,
+/// sharing the cache across steps.
+fn assert_attention_block_matches_reference(case: BlockCase) {
+    let device = runtime();
+    let ctx = device.create_context().unwrap();
+    let BlockCase {
+        q_heads,
+        kv_heads,
+        head,
+        seq,
+        eps,
+        theta,
+        qk_scale,
+        vo_scale,
+        positions,
+    } = case;
+    let hidden = q_heads * head;
+    let kv_dim = kv_heads * head;
+    let mut block =
         CausalAttentionBlock::with_eps(&device, hidden as u32, q_heads as u32, seq, eps).unwrap();
+    if theta != DEFAULT_ROPE_THETA {
+        block = block.with_rope_theta(theta).unwrap();
+    }
     assert_eq!(block.eps(), eps);
+    assert_eq!(block.rope_theta(), theta);
     let cache = KvCache::new(&device, 1, seq, kv_heads as u32, head as u32).unwrap();
+    let scaled = |len, seed, scale: f32| -> Vec<f32> {
+        cpu_ref::pseudo_random(len, seed)
+            .into_iter()
+            .map(|v| v * scale)
+            .collect()
+    };
     let norm_h = cpu_ref::pseudo_random(hidden, 60);
-    let wq_h = cpu_ref::pseudo_random(hidden * hidden, 61);
-    let wk_h = cpu_ref::pseudo_random(kv_dim * hidden, 62);
-    let wv_h = cpu_ref::pseudo_random(kv_dim * hidden, 63);
-    let wo_h = cpu_ref::pseudo_random(hidden * hidden, 64);
+    let wq_h = scaled(hidden * hidden, 61, qk_scale);
+    let wk_h = scaled(kv_dim * hidden, 62, qk_scale);
+    let wv_h = scaled(kv_dim * hidden, 63, vo_scale);
+    let wo_h = scaled(hidden * hidden, 64, vo_scale);
+    let matrix = |rows: usize, cols: usize, data: &[f32]| {
+        Tensor::from_f32(&device, TensorShape::matrix(rows as u32, cols as u32), data).unwrap()
+    };
     let norm = Tensor::from_f32(&device, TensorShape::vector(hidden as u32), &norm_h).unwrap();
-    let wq = Tensor::from_f32(
-        &device,
-        TensorShape::matrix(hidden as u32, hidden as u32),
-        &wq_h,
-    )
-    .unwrap();
-    let wk = Tensor::from_f32(
-        &device,
-        TensorShape::matrix(kv_dim as u32, hidden as u32),
-        &wk_h,
-    )
-    .unwrap();
-    let wv = Tensor::from_f32(
-        &device,
-        TensorShape::matrix(kv_dim as u32, hidden as u32),
-        &wv_h,
-    )
-    .unwrap();
-    let wo = Tensor::from_f32(
-        &device,
-        TensorShape::matrix(hidden as u32, hidden as u32),
-        &wo_h,
-    )
-    .unwrap();
+    let wq = matrix(hidden, hidden, &wq_h);
+    let wk = matrix(kv_dim, hidden, &wk_h);
+    let wv = matrix(kv_dim, hidden, &wv_h);
+    let wo = matrix(hidden, hidden, &wo_h);
     let mut x_host = cpu_ref::pseudo_random(hidden, 65);
     let x = Tensor::from_f32(&device, TensorShape::vector(hidden as u32), &x_host).unwrap();
     let mut key = vec![0.0_f32; seq as usize * kv_dim];
@@ -914,7 +989,7 @@ fn causal_attention_block_matches_cpu_reference() {
         value: wv.view(),
         output: wo.view(),
     };
-    for pos in [0u32, 7, 8, 15] {
+    for pos in positions {
         let step = step_buf(&device, 3, pos);
         let mut scheme = Scheme::new(&ctx);
         block
@@ -940,13 +1015,101 @@ fn causal_attention_block_matches_cpu_reference() {
             head,
             pos,
             eps,
+            theta,
         );
         cpu_ref::assert_close(
-            &format!("attention block pos {pos}"),
+            &format!("attention block {q_heads}q/{kv_heads}kv pos {pos}"),
             &read_f32(&mut scheme, x.buffer()),
             &x_host,
         );
     }
+}
+
+#[test]
+fn causal_attention_block_matches_cpu_reference() {
+    assert_attention_block_matches_reference(BlockCase {
+        q_heads: 2,
+        kv_heads: 1,
+        head: 4,
+        seq: 16,
+        // Large enough that a dropped eps (the 1e-5 default) misses the reference.
+        eps: 0.1,
+        theta: DEFAULT_ROPE_THETA,
+        qk_scale: 1.0,
+        vo_scale: 1.0,
+        positions: vec![0, 7, 8, 15],
+    });
+}
+
+/// SmolLM2-135M's attention: nine query heads in three groups of three over
+/// three cache heads of 64, RoPE base 100000. Every position is decoded, so
+/// each query head attends over a full cache that differs per kv head; reading
+/// the wrong group, or rotating at the default base, misses the reference.
+#[test]
+fn grouped_query_attention_block_matches_cpu_reference() {
+    assert_attention_block_matches_reference(BlockCase {
+        q_heads: 9,
+        kv_heads: 3,
+        head: 64,
+        seq: 48,
+        eps: DEFAULT_RMS_EPS,
+        theta: 100_000.0,
+        qk_scale: 0.125,
+        vo_scale: 1.0 / 24.0,
+        positions: (0..48).collect(),
+    });
+}
+
+#[test]
+fn grouped_query_attention_rejects_partial_groups() {
+    let device = runtime();
+    let ctx = device.create_context().unwrap();
+    let (hidden, head) = (36u32, 4u32);
+    let block = CausalAttentionBlock::new(&device, hidden, 9, 8).unwrap();
+    let cache = KvCache::new(&device, 1, 8, 2, head).unwrap();
+    let norm = Tensor::zeros(&device, TensorShape::vector(hidden), TensorDType::F32).unwrap();
+    let square = Tensor::zeros(
+        &device,
+        TensorShape::matrix(hidden, hidden),
+        TensorDType::F32,
+    )
+    .unwrap();
+    let kv = Tensor::zeros(
+        &device,
+        TensorShape::matrix(2 * head, hidden),
+        TensorDType::F32,
+    )
+    .unwrap();
+    let x = Tensor::zeros(&device, TensorShape::vector(hidden), TensorDType::F32).unwrap();
+    let step = step_buf(&device, 0, 0);
+    let mut scheme = Scheme::new(&ctx);
+    let err = expect_record_err(block.record(
+        &mut scheme,
+        x.view(),
+        CausalAttentionBlockWeights {
+            norm: norm.view(),
+            query: square.view(),
+            key: kv.view(),
+            value: kv.view(),
+            output: square.view(),
+        },
+        cache.layer(0).unwrap(),
+        &step,
+    ));
+    assert!(err.to_string().contains("query groups"), "{err}");
+}
+
+#[test]
+fn rope_theta_must_exceed_one() {
+    let device = runtime();
+    let block = || CausalAttentionBlock::new(&device, 8, 2, 4).unwrap();
+    assert_eq!(block().rope_theta(), DEFAULT_ROPE_THETA);
+    assert!(block().with_rope_theta(1.0).is_err());
+    assert!(block().with_rope_theta(f32::NAN).is_err());
+    assert_eq!(
+        block().with_rope_theta(100_000.0).unwrap().rope_theta(),
+        100_000.0
+    );
 }
 
 #[test]

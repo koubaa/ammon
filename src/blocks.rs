@@ -18,7 +18,7 @@ use crate::kernels::{
     AttentionCombineKernel, AttentionPartialKernel, CacheStoreKernel, EmbedKernel,
     RmsnormInplaceKernel, RmsnormKernel, RmsnormUnweightedInplaceKernel, RmsnormUnweightedKernel,
     RopeStoreKernel, SwigluKernel, TensorKernels, ATTENTION_MAX_HEAD, ATTENTION_MAX_SPLITS,
-    ATTENTION_SPLIT, DEFAULT_ROPE_THETA,
+    ATTENTION_SPLIT,
 };
 use crate::moe::MoeTopkKernel;
 use anyhow::Context;
@@ -79,6 +79,7 @@ pub(crate) struct AttentionSites<'a> {
     pub wv: TensorView<'a>,
     pub wo: TensorView<'a>,
     pub eps: f32,
+    pub rope_theta: f32,
 }
 
 /// Activation and weight views for one SwiGLU feed-forward block.
@@ -253,6 +254,14 @@ impl Blocks {
                 "attention: kv width must be even and no wider than q".into(),
             ));
         }
+        let kv_heads = sites.key.shape().dim(1)?;
+        if kv_heads == 0 || kv_dim != kv_heads * head || q_heads % kv_heads != 0 {
+            return Err(GoldyError::Validation(format!(
+                "attention: {q_heads} query heads over {kv_heads} cache heads of {head} \
+                 need a kv projection of {} rows and whole query groups; wk has {kv_dim} rows",
+                kv_heads * head
+            )));
+        }
         if hidden < kv_dim {
             return Err(GoldyError::Validation(
                 "attention: hidden width is shorter than the kv projection".into(),
@@ -288,7 +297,7 @@ impl Blocks {
                 proj,
                 sites.key,
                 sites.step,
-                DEFAULT_ROPE_THETA,
+                sites.rope_theta,
             )?
             .over_1d((q_dim / 2).max(1));
         self.cache_store

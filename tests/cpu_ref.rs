@@ -5,8 +5,6 @@
 
 #![allow(dead_code)]
 
-use ammon::kernels::DEFAULT_ROPE_THETA;
-
 pub fn pseudo_random(len: usize, seed: u32) -> Vec<f32> {
     let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
     (0..len)
@@ -76,9 +74,8 @@ pub fn swiglu(hb: &[f32], hb2: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Pairwise RoPE. `k` may be shorter than `q` (the kv projection).
-pub fn rope(q: &mut [f32], k: &mut [f32], head: usize, pos: u32) {
-    let theta = DEFAULT_ROPE_THETA;
+/// Pairwise RoPE at base `theta`. `k` may be shorter than `q` (the kv projection).
+pub fn rope(q: &mut [f32], k: &mut [f32], head: usize, pos: u32, theta: f32) {
     let mut i = 0;
     while i < q.len() {
         let head_dim = (i % head) as f32;
@@ -135,6 +132,7 @@ pub fn attention(
 }
 
 /// One pre-norm attention step. `key` / `value` are `[seq, kv_heads, head]` and are updated.
+#[allow(clippy::too_many_arguments)]
 pub fn attention_block_step(
     x: &mut [f32],
     norm_w: &[f32],
@@ -149,6 +147,7 @@ pub fn attention_block_step(
     head: usize,
     pos: u32,
     eps: f32,
+    theta: f32,
 ) {
     let hidden = x.len();
     let kv_dim = kv_heads * head;
@@ -156,7 +155,7 @@ pub fn attention_block_step(
     let mut q = gemv(wq, hidden, hidden, &xn);
     let mut k = gemv(wk, kv_dim, hidden, &xn);
     let v = gemv(wv, kv_dim, hidden, &xn);
-    rope(&mut q, &mut k, head, pos);
+    rope(&mut q, &mut k, head, pos, theta);
     let base = pos as usize * kv_dim;
     key[base..base + kv_dim].copy_from_slice(&k);
     value[base..base + kv_dim].copy_from_slice(&v);

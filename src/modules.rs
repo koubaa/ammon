@@ -142,7 +142,7 @@ impl StateTensor {
 }
 
 pub use crate::depth::DEPTH_RMS_EPS;
-pub use crate::kernels::DEFAULT_RMS_EPS;
+pub use crate::kernels::{DEFAULT_RMS_EPS, DEFAULT_ROPE_THETA};
 
 /// Token embedding table gather. No decode scratch.
 pub struct Embedding {
@@ -322,11 +322,18 @@ pub struct PackedExperts<'a> {
 }
 
 /// Pre-norm causal attention block: RMSNorm, QKV, RoPE, attention, projection, residual.
+///
+/// Query heads share key/value heads in contiguous groups (grouped-query
+/// attention): query head `h` reads cache head `h / (query_heads / kv_heads)`,
+/// where `kv_heads` is the cache's head count. RoPE rotates adjacent pairs
+/// `(2i, 2i + 1)` of each head at base [`DEFAULT_ROPE_THETA`] unless
+/// [`Self::with_rope_theta`] says otherwise.
 pub struct CausalAttentionBlock {
     blocks: Arc<Blocks>,
     hidden: u32,
     query_heads: u32,
     eps: f32,
+    rope_theta: f32,
 }
 
 impl CausalAttentionBlock {
@@ -355,11 +362,26 @@ impl CausalAttentionBlock {
             hidden,
             query_heads,
             eps,
+            rope_theta: DEFAULT_ROPE_THETA,
         })
+    }
+
+    /// RoPE base frequency: pair `i` of a head turns by
+    /// `position * theta^(-2i / head)`.
+    pub fn with_rope_theta(mut self, theta: f32) -> anyhow::Result<Self> {
+        if !(theta.is_finite() && theta > 1.0) {
+            anyhow::bail!("RoPE theta must be finite and greater than 1, got {theta}");
+        }
+        self.rope_theta = theta;
+        Ok(self)
     }
 
     pub fn eps(&self) -> f32 {
         self.eps
+    }
+
+    pub fn rope_theta(&self) -> f32 {
+        self.rope_theta
     }
 
     pub fn record(
@@ -385,6 +407,7 @@ impl CausalAttentionBlock {
                 wv: weights.value,
                 wo: weights.output,
                 eps: self.eps,
+                rope_theta: self.rope_theta,
             },
         )
     }
