@@ -20,7 +20,7 @@ on:
     types: [goldy_main]
 
 env:
-  GOLDY_REF: 231c8d3d707183c2b2f2fdb7799a6772b81f505b
+  GOLDY_REF: d38a78c4d26545df9b7f59143421e99bd03e78f3
 
 jobs:
   test:
