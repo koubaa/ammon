@@ -144,7 +144,7 @@ impl StateTensor {
 }
 
 pub use crate::depth::DEPTH_RMS_EPS;
-pub use crate::kernels::{DEFAULT_RMS_EPS, DEFAULT_ROPE_THETA};
+pub use crate::kernels::{RopeLayout, DEFAULT_RMS_EPS, DEFAULT_ROPE_THETA};
 
 /// Token embedding gather from an F32 or packed BF16 `[vocab, dim]` table, widened
 /// to f32 in `x`. A BF16 table may be the same view a tied output head multiplies by.
@@ -320,13 +320,14 @@ pub struct PackedExperts<'a> {
 /// attention): query head `h` reads cache head `h / (query_heads / kv_heads)`,
 /// where `kv_heads` is the cache's head count. RoPE rotates adjacent pairs
 /// `(2i, 2i + 1)` of each head at base [`DEFAULT_ROPE_THETA`] unless
-/// [`Self::with_rope_theta`] says otherwise.
+/// [`Self::with_rope_theta`] and [`Self::with_rope_layout`] say otherwise.
 pub struct CausalAttentionBlock {
     blocks: Arc<Blocks>,
     hidden: u32,
     query_heads: u32,
     eps: f32,
     rope_theta: f32,
+    rope_layout: RopeLayout,
 }
 
 impl CausalAttentionBlock {
@@ -356,6 +357,7 @@ impl CausalAttentionBlock {
             query_heads,
             eps,
             rope_theta: DEFAULT_ROPE_THETA,
+            rope_layout: RopeLayout::AdjacentPairs,
         })
     }
 
@@ -369,12 +371,24 @@ impl CausalAttentionBlock {
         Ok(self)
     }
 
+    /// Which lanes of each query and key head turn together. Checkpoints whose
+    /// projections emit heads as two halves (`(j, j + head / 2)`) use
+    /// [`RopeLayout::SplitHalves`] and load their q and k rows unpermuted.
+    pub fn with_rope_layout(mut self, layout: RopeLayout) -> Self {
+        self.rope_layout = layout;
+        self
+    }
+
     pub fn eps(&self) -> f32 {
         self.eps
     }
 
     pub fn rope_theta(&self) -> f32 {
         self.rope_theta
+    }
+
+    pub fn rope_layout(&self) -> RopeLayout {
+        self.rope_layout
     }
 
     pub fn record(
@@ -401,6 +415,7 @@ impl CausalAttentionBlock {
                 wo: weights.output,
                 eps: self.eps,
                 rope_theta: self.rope_theta,
+                rope_layout: self.rope_layout,
             },
         )
     }

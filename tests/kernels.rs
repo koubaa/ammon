@@ -9,11 +9,11 @@ use ammon::gpu::create_runtime;
 use ammon::kernels::{
     AttentionCombineKernel, AttentionKernel, AttentionPartialKernel, CacheStoreKernel, DecodeStep,
     EmbedKernel, GemvKernel, RmsnormInplaceKernel, RmsnormKernel, RmsnormUnweightedInplaceKernel,
-    RmsnormUnweightedKernel, RopeKernel, RopeStoreKernel, SwigluKernel, TensorKernels,
-    ATTENTION_SPLIT, DEFAULT_RMS_EPS, DEFAULT_ROPE_THETA,
+    RmsnormUnweightedKernel, RopeKernel, RopeStoreHalvesKernel, RopeStoreKernel, SwigluKernel,
+    TensorKernels, ATTENTION_SPLIT, DEFAULT_RMS_EPS, DEFAULT_ROPE_THETA,
 };
 use ammon::{
-    CausalAttentionBlock, CausalAttentionBlockWeights, KvCache, RmsNorm, SwiGluBlock,
+    CausalAttentionBlock, CausalAttentionBlockWeights, KvCache, RmsNorm, RopeLayout, SwiGluBlock,
     SwiGluBlockWeights,
 };
 use goldy::{BufferKind, MemoryExchange, Runtime, Scheme, Tensor, TensorDType, TensorShape};
@@ -931,6 +931,7 @@ struct BlockCase {
     /// Scales V and output weights so the residual stays near the input's size.
     vo_scale: f32,
     positions: Vec<u32>,
+    layout: RopeLayout,
 }
 
 /// Decode `case.positions` in order through one block and the CPU reference,
@@ -948,6 +949,7 @@ fn assert_attention_block_matches_reference(case: BlockCase) {
         qk_scale,
         vo_scale,
         positions,
+        layout,
     } = case;
     let hidden = q_heads * head;
     let kv_dim = kv_heads * head;
@@ -956,8 +958,10 @@ fn assert_attention_block_matches_reference(case: BlockCase) {
     if theta != DEFAULT_ROPE_THETA {
         block = block.with_rope_theta(theta).unwrap();
     }
+    block = block.with_rope_layout(layout);
     assert_eq!(block.eps(), eps);
     assert_eq!(block.rope_theta(), theta);
+    assert_eq!(block.rope_layout(), layout);
     let cache = KvCache::new(&device, 1, seq, kv_heads as u32, head as u32).unwrap();
     let scaled = |len, seed, scale: f32| -> Vec<f32> {
         cpu_ref::pseudo_random(len, seed)
@@ -978,6 +982,15 @@ fn assert_attention_block_matches_reference(case: BlockCase) {
     let wk = matrix(kv_dim, hidden, &wk_h);
     let wv = matrix(kv_dim, hidden, &wv_h);
     let wo = matrix(hidden, hidden, &wo_h);
+    // The reference rotates adjacent pairs: give it the same heads with each
+    // q and k head's halves interleaved.
+    let (wq_ref, wk_ref) = match layout {
+        RopeLayout::AdjacentPairs => (wq_h.clone(), wk_h.clone()),
+        RopeLayout::SplitHalves => (
+            cpu_ref::interleave_head_rows(&wq_h, hidden, head),
+            cpu_ref::interleave_head_rows(&wk_h, hidden, head),
+        ),
+    };
     let mut x_host = cpu_ref::pseudo_random(hidden, 65);
     let x = Tensor::from_f32(&device, TensorShape::vector(hidden as u32), &x_host).unwrap();
     let mut key = vec![0.0_f32; seq as usize * kv_dim];
@@ -1004,8 +1017,8 @@ fn assert_attention_block_matches_reference(case: BlockCase) {
         cpu_ref::attention_block_step(
             &mut x_host,
             &norm_h,
-            &wq_h,
-            &wk_h,
+            &wq_ref,
+            &wk_ref,
             &wv_h,
             &wo_h,
             &mut key,
@@ -1018,7 +1031,7 @@ fn assert_attention_block_matches_reference(case: BlockCase) {
             theta,
         );
         cpu_ref::assert_close(
-            &format!("attention block {q_heads}q/{kv_heads}kv pos {pos}"),
+            &format!("attention block {q_heads}q/{kv_heads}kv {layout:?} pos {pos}"),
             &read_f32(&mut scheme, x.buffer()),
             &x_host,
         );
@@ -1038,6 +1051,7 @@ fn causal_attention_block_matches_cpu_reference() {
         qk_scale: 1.0,
         vo_scale: 1.0,
         positions: vec![0, 7, 8, 15],
+        layout: RopeLayout::AdjacentPairs,
     });
 }
 
@@ -1057,7 +1071,81 @@ fn grouped_query_attention_block_matches_cpu_reference() {
         qk_scale: 0.125,
         vo_scale: 1.0 / 24.0,
         positions: (0..48).collect(),
+        layout: RopeLayout::AdjacentPairs,
     });
+}
+
+/// SmolLM2-135M's attention over unpermuted Hugging Face q and k rows: each head
+/// turns lane `j` with lane `j + 32`. Rotating adjacent pairs instead misses.
+#[test]
+fn split_halves_attention_block_matches_cpu_reference() {
+    assert_attention_block_matches_reference(BlockCase {
+        q_heads: 9,
+        kv_heads: 3,
+        head: 64,
+        seq: 24,
+        eps: DEFAULT_RMS_EPS,
+        theta: 100_000.0,
+        qk_scale: 0.125,
+        vo_scale: 1.0 / 24.0,
+        positions: (0..24).collect(),
+        layout: RopeLayout::SplitHalves,
+    });
+}
+
+#[test]
+fn rope_store_halves_rotates_split_heads() {
+    let device = runtime();
+    let ctx = device.create_context().unwrap();
+    let (q_heads, kv_heads, head) = (9usize, 3usize, 8usize);
+    let kv_dim = kv_heads * head;
+    let pos = 37u32;
+    let theta = 100_000.0_f32;
+    let q_init = cpu_ref::pseudo_random(q_heads * head, 54);
+    let k_init = cpu_ref::pseudo_random(kv_dim, 55);
+    let q = Tensor::from_f32(
+        &device,
+        TensorShape::matrix(q_heads as u32, head as u32),
+        &q_init,
+    )
+    .unwrap();
+    let k_proj = Tensor::from_f32(&device, TensorShape::vector(kv_dim as u32), &k_init).unwrap();
+    let k = Tensor::zeros(
+        &device,
+        TensorShape::from_dims(&[pos + 1, kv_heads as u32, head as u32]).unwrap(),
+        TensorDType::F32,
+    )
+    .unwrap();
+    let step = step_buf(&device, 0, pos);
+    let mut scheme = Scheme::new(&ctx);
+    RopeStoreHalvesKernel::prepare(&device)
+        .unwrap()
+        .record(
+            &mut scheme,
+            "rope_store_halves",
+            q.view(),
+            k_proj.view(),
+            k.view(),
+            &step,
+            theta,
+        )
+        .unwrap()
+        .over_1d((q_heads * head / 2) as u32);
+    let (mut q_want, mut k_want) = (q_init.clone(), k_init.clone());
+    cpu_ref::rope_halves(&mut q_want, &mut k_want, head, pos, theta);
+    let (mut q_pairs, mut k_pairs) = (q_init, k_init);
+    cpu_ref::rope(&mut q_pairs, &mut k_pairs, head, pos, theta);
+    assert!(
+        q_want
+            .iter()
+            .zip(&q_pairs)
+            .any(|(a, b)| (a - b).abs() > 1e-2),
+        "the layout should matter at position {pos}"
+    );
+    cpu_ref::assert_close("rope q", &read_f32(&mut scheme, q.buffer()), &q_want);
+    let k_out = read_f32(&mut scheme, k.buffer());
+    let base = pos as usize * kv_dim;
+    cpu_ref::assert_close("rope k", &k_out[base..], &k_want);
 }
 
 #[test]
@@ -1097,6 +1185,39 @@ fn grouped_query_attention_rejects_partial_groups() {
         &step,
     ));
     assert!(err.to_string().contains("query groups"), "{err}");
+}
+
+#[test]
+fn attention_rejects_odd_heads() {
+    let device = runtime();
+    let ctx = device.create_context().unwrap();
+    let (hidden, head) = (6u32, 3u32);
+    let block = CausalAttentionBlock::new(&device, hidden, 2, 4).unwrap();
+    let cache = KvCache::new(&device, 1, 4, 2, head).unwrap();
+    let norm = Tensor::zeros(&device, TensorShape::vector(hidden), TensorDType::F32).unwrap();
+    let square = Tensor::zeros(
+        &device,
+        TensorShape::matrix(hidden, hidden),
+        TensorDType::F32,
+    )
+    .unwrap();
+    let x = Tensor::zeros(&device, TensorShape::vector(hidden), TensorDType::F32).unwrap();
+    let step = step_buf(&device, 0, 0);
+    let mut scheme = Scheme::new(&ctx);
+    let err = expect_record_err(block.record(
+        &mut scheme,
+        x.view(),
+        CausalAttentionBlockWeights {
+            norm: norm.view(),
+            query: square.view(),
+            key: square.view(),
+            value: square.view(),
+            output: square.view(),
+        },
+        cache.layer(0).unwrap(),
+        &step,
+    ));
+    assert!(err.to_string().contains("must be even"), "{err}");
 }
 
 #[test]

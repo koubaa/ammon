@@ -17,8 +17,8 @@ use crate::depth::{DepthCopyRowsKernel, DepthMixKernel, DepthStoreKernel};
 use crate::kernels::{
     AttentionCombineKernel, AttentionPartialKernel, CacheStoreKernel, EmbedBf16Kernel, EmbedKernel,
     RmsnormInplaceKernel, RmsnormKernel, RmsnormUnweightedInplaceKernel, RmsnormUnweightedKernel,
-    RopeStoreKernel, SwigluKernel, TensorKernels, ATTENTION_MAX_HEAD, ATTENTION_MAX_SPLITS,
-    ATTENTION_SPLIT,
+    RopeLayout, RopeStoreHalvesKernel, RopeStoreKernel, SwigluKernel, TensorKernels,
+    ATTENTION_MAX_HEAD, ATTENTION_MAX_SPLITS, ATTENTION_SPLIT,
 };
 use crate::moe::MoeTopkKernel;
 use anyhow::Context;
@@ -37,6 +37,7 @@ pub(crate) struct Blocks {
     #[allow(dead_code)]
     rmsnorm_inplace: RmsnormInplaceKernel,
     rope_store: RopeStoreKernel,
+    rope_store_halves: RopeStoreHalvesKernel,
     cache_store: CacheStoreKernel,
     attention_partial: AttentionPartialKernel,
     attention_combine: AttentionCombineKernel,
@@ -81,6 +82,7 @@ pub(crate) struct AttentionSites<'a> {
     pub wo: TensorView<'a>,
     pub eps: f32,
     pub rope_theta: f32,
+    pub rope_layout: RopeLayout,
 }
 
 /// Activation and weight views for one SwiGLU feed-forward block.
@@ -117,6 +119,8 @@ impl Blocks {
             rmsnorm_inplace: RmsnormInplaceKernel::prepare(runtime)
                 .context("prepare rmsnorm_inplace kernel")?,
             rope_store: RopeStoreKernel::prepare(runtime).context("prepare rope_store kernel")?,
+            rope_store_halves: RopeStoreHalvesKernel::prepare(runtime)
+                .context("prepare rope_store_halves kernel")?,
             cache_store: CacheStoreKernel::prepare(runtime)
                 .context("prepare cache_store kernel")?,
             attention_partial: AttentionPartialKernel::prepare(runtime)
@@ -290,6 +294,11 @@ impl Blocks {
                 "attention: kv width must be even and no wider than q".into(),
             ));
         }
+        if head % 2 != 0 {
+            return Err(GoldyError::Validation(format!(
+                "attention: RoPE turns lane pairs, so head size {head} must be even"
+            )));
+        }
         let kv_heads = sites.key.shape().dim(1)?;
         if kv_heads == 0 || kv_dim != kv_heads * head || q_heads % kv_heads != 0 {
             return Err(GoldyError::Validation(format!(
@@ -325,8 +334,8 @@ impl Blocks {
             .linear_into(scheme, "wq", sites.wq, xb, q_flat)?;
         self.tensors.linear_into(scheme, "wk", sites.wk, xb, proj)?;
         self.tensors.linear_into(scheme, "wv", sites.wv, xb, v)?;
-        self.rope_store
-            .record(
+        let rope = match sites.rope_layout {
+            RopeLayout::AdjacentPairs => self.rope_store.record(
                 scheme,
                 "rope",
                 q,
@@ -334,8 +343,18 @@ impl Blocks {
                 sites.key,
                 sites.step,
                 sites.rope_theta,
-            )?
-            .over_1d((q_dim / 2).max(1));
+            )?,
+            RopeLayout::SplitHalves => self.rope_store_halves.record(
+                scheme,
+                "rope",
+                q,
+                proj,
+                sites.key,
+                sites.step,
+                sites.rope_theta,
+            )?,
+        };
+        rope.over_1d((q_dim / 2).max(1));
         self.cache_store
             .record(scheme, "wv_store", v, sites.value, sites.step)?
             .over_1d(kv_dim);

@@ -94,6 +94,46 @@ pub fn rope(q: &mut [f32], k: &mut [f32], head: usize, pos: u32, theta: f32) {
     }
 }
 
+/// RoPE over lanes `(j, j + head / 2)` of each head, pair `j` at the frequency of
+/// adjacent pair `j`. `k` may be shorter than `q` (the kv projection).
+pub fn rope_halves(q: &mut [f32], k: &mut [f32], head: usize, pos: u32, theta: f32) {
+    let half = head / 2;
+    for start in (0..q.len()).step_by(head) {
+        for j in 0..half {
+            let freq = 1.0_f32 / theta.powf((2 * j) as f32 / head as f32);
+            let val = pos as f32 * freq;
+            let (fcr, fci) = (val.cos(), val.sin());
+            let (a, b) = (start + j, start + j + half);
+            let (q0, q1) = (q[a], q[b]);
+            q[a] = q0 * fcr - q1 * fci;
+            q[b] = q0 * fci + q1 * fcr;
+            if b < k.len() {
+                let (k0, k1) = (k[a], k[b]);
+                k[a] = k0 * fcr - k1 * fci;
+                k[b] = k0 * fci + k1 * fcr;
+            }
+        }
+    }
+}
+
+/// Reorders the rows of each `head`-row group of a `[rows, cols]` matrix from
+/// split halves to adjacent pairs: row `j` goes to `2j`, row `j + head / 2` to `2j + 1`.
+pub fn interleave_head_rows(w: &[f32], cols: usize, head: usize) -> Vec<f32> {
+    let half = head / 2;
+    let mut out = vec![0.0; w.len()];
+    for (r, row) in w.chunks(cols).enumerate() {
+        let (start, lane) = (r - r % head, r % head);
+        let to = start
+            + if lane < half {
+                2 * lane
+            } else {
+                2 * (lane - half) + 1
+            };
+        out[to * cols..(to + 1) * cols].copy_from_slice(row);
+    }
+    out
+}
+
 pub fn attention(
     q: &[f32],
     key: &[f32],

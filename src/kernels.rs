@@ -7,6 +7,16 @@ pub const WORKGROUP: u32 = 256;
 /// Llama-2 / llama2.c default RoPE base frequency.
 pub const DEFAULT_ROPE_THETA: f32 = 10000.0;
 
+/// Which lanes of a head RoPE rotates together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RopeLayout {
+    /// Adjacent lanes `(2j, 2j + 1)`.
+    #[default]
+    AdjacentPairs,
+    /// Lane `j` of the first half with lane `j` of the second, `(j, j + head / 2)`.
+    SplitHalves,
+}
+
 /// RMSNorm epsilon used by Llama-style callers.
 ///
 /// `rsqrt(mean(x²) + eps)`. [`crate::RmsNorm::new`] and the pre-norm blocks keep
@@ -299,6 +309,48 @@ fn rope_store(
         let k1 = k_proj[i + 1];
         k[k_base + i] = k0 * fcr - k1 * fci;
         k[k_base + i + 1] = k0 * fci + k1 * fcr;
+    }
+}
+
+/// [`rope_store`] for heads whose rotated pairs are `(j, j + head / 2)`.
+///
+/// One thread owns pair `p`: lane `j = p % (head / 2)` of head `p / (head / 2)` and its
+/// partner half a head later. Pair `j` turns at the frequency of adjacent pair `j`.
+#[goldy::compute(workgroup_size = [256, 1, 1])]
+fn rope_store_halves(
+    #[tensor(shape = [q_heads, head])] q: goldy::gpu::TensorMut<f32>,
+    #[tensor(shape = [kv_dim])] k_proj: goldy::gpu::Tensor<f32>,
+    #[tensor(shape = [seq, kv_heads, head])] k: goldy::gpu::TensorWrite<f32>,
+    step: &[DecodeStep],
+    theta: f32,
+) {
+    let p = goldy::gpu::global_id().x;
+    let dim = q.len();
+    if p * 2 >= dim {
+        return;
+    }
+    let pos = step[0].position;
+    let head_size = q.dim(1);
+    let half = head_size / 2;
+    let j = p % half;
+    let a = (p / half) * head_size + j;
+    let b = a + half;
+    let kv_dim = k_proj.len();
+    let k_base = pos * kv_dim;
+    let head_dim = (j * 2) as i32;
+    let freq = 1.0 / goldy::gpu::pow(theta, (head_dim as f32) / (head_size as f32));
+    let val = (pos as f32) * freq;
+    let fcr = goldy::gpu::cos(val);
+    let fci = goldy::gpu::sin(val);
+    let q0 = q[a];
+    let q1 = q[b];
+    q[a] = q0 * fcr - q1 * fci;
+    q[b] = q0 * fci + q1 * fcr;
+    if p * 2 < kv_dim {
+        let k0 = k_proj[a];
+        let k1 = k_proj[b];
+        k[k_base + a] = k0 * fcr - k1 * fci;
+        k[k_base + b] = k0 * fci + k1 * fcr;
     }
 }
 
@@ -644,6 +696,7 @@ pub use rmsnorm_unweighted::Kernel as RmsnormUnweightedKernel;
 pub use rmsnorm_unweighted_inplace::Kernel as RmsnormUnweightedInplaceKernel;
 pub use rope::Kernel as RopeKernel;
 pub use rope_store::Kernel as RopeStoreKernel;
+pub use rope_store_halves::Kernel as RopeStoreHalvesKernel;
 pub use swiglu::Kernel as SwigluKernel;
 
 /// Goldy tensor add / semantic matmul, prepared once per runtime.
