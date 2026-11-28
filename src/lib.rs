@@ -102,9 +102,9 @@ pub use modules::{
     CausalAttentionBlock, CausalAttentionBlockWeights, DecodeAttention, DecodeAttentionKind,
     DecodeAttentionWeights, DecodeKvCache, DecodeLayerState, DecodeLayerStateSpec, DecodeMoe,
     DepthMix, DynamicShortConv, Embedding, ExpertWeight, HeadL2Clip, KvCache, KvLayer, Linear,
-    LogPositionScale, PackedExperts, RmsNorm, RouterWeight, ShortConv, SigmoidGate, Softcap,
-    SoftcappedSwiGlu, SwiGluBlock, SwiGluBlockWeights, DEFAULT_RMS_EPS, DEFAULT_ROPE_THETA,
-    DEPTH_RMS_EPS,
+    LogPositionScale, PackedExperts, RmsNorm, RopeLayout, RouterWeight, ShortConv, SigmoidGate,
+    Softcap, SoftcappedSwiGlu, SwiGluBlock, SwiGluBlockWeights, DEFAULT_RMS_EPS,
+    DEFAULT_ROPE_THETA, DEPTH_RMS_EPS,
 };
 
 pub use generate::{
