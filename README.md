@@ -31,6 +31,8 @@ default `ArithmeticPolicy::MatchRecorded` in place.
 
 `RmsnormKernel::record` and `RmsnormInplaceKernel::record` take a trailing `eps: f32`. That is a source break for anyone calling those kernels directly. `RmsNorm::new` and the pre-norm block `new` constructors use `DEFAULT_RMS_EPS` (`1e-5`). Pass another epsilon with `with_eps`.
 
+`CausalAttentionBlock` rotates adjacent pairs `(2i, 2i + 1)` of each head at RoPE base `DEFAULT_ROPE_THETA` (`10000`); `with_rope_theta` sets another base. Its query heads read the KV cache in grouped-query fashion: query head `h` uses cache head `h / (query_heads / kv_heads)`, and recording fails unless the cache's heads divide the query heads and match the key projection's rows.
+
 A module owns every buffer its recorded dispatches bind, allocated once when it is built, and must outlive the schemes it records into. Schemes do not keep scratch alive: dropping a module and submitting a scheme it recorded into fails with `StaleResource`. Modules whose scratch depends on the input width take it at construction: `RmsNorm::new(runtime, dim)`, `RmsNorm::with_eps(runtime, dim, eps)`, `Softcap::new(runtime, len, cap)`, `SigmoidGate::new(runtime, len)`, and `SoftcappedSwiGlu::new(runtime, len, gate_cap, up_cap)`. Each record on one module binds the same scratch, so give sites that should not share it their own module.
 
 ## CI goldy pin

@@ -11,7 +11,7 @@ use ammon::gpu::create_runtime;
 use ammon::kernels::DecodeStep;
 use ammon::{
     configure_inference_scheme, CausalAttentionBlock, CausalAttentionBlockWeights, DepthMix,
-    KvCache, SwiGluBlock, SwiGluBlockWeights,
+    KvCache, SwiGluBlock, SwiGluBlockWeights, DEFAULT_RMS_EPS, DEFAULT_ROPE_THETA,
 };
 use goldy::{BufferKind, Runtime, Scheme, Tensor, TensorShape};
 
@@ -31,52 +31,49 @@ fn read_f32(scheme: &mut Scheme, buf: &goldy::Buffer) -> Vec<f32> {
     bytemuck::cast_slice(&bytes).to_vec()
 }
 
-#[test]
-fn fused_attention_block_norm_matches_cpu_reference() {
+/// One [`CausalAttentionBlock`] under automatic fusion and inference arithmetic,
+/// decoded at `positions` in order against the CPU reference.
+#[allow(clippy::too_many_arguments)]
+fn assert_fused_attention_matches_reference(
+    q_heads: usize,
+    kv_heads: usize,
+    head: usize,
+    seq: u32,
+    eps: f32,
+    theta: f32,
+    scales: [f32; 2],
+    positions: &[u32],
+) {
     let device = runtime();
     let ctx = device.create_context().unwrap();
-    // 0.1 is large next to mean(x²), so a constructor that drops eps fails.
-    let eps = 0.1;
-    let hidden = 8usize;
-    let q_heads = 2usize;
-    let kv_heads = 1usize;
-    let head = hidden / q_heads;
-    let seq = 16u32;
+    let hidden = q_heads * head;
     let kv_dim = kv_heads * head;
-    let block =
-        CausalAttentionBlock::with_eps(&device, hidden as u32, q_heads as u32, seq, eps).unwrap();
+    let block = CausalAttentionBlock::with_eps(&device, hidden as u32, q_heads as u32, seq, eps)
+        .unwrap()
+        .with_rope_theta(theta)
+        .unwrap();
     assert_eq!(block.eps(), eps);
     let cache = KvCache::new(&device, 1, seq, kv_heads as u32, head as u32).unwrap();
+    let [qk, vo] = scales;
+    let scaled = |len, seed, scale: f32| -> Vec<f32> {
+        cpu_ref::pseudo_random(len, seed)
+            .into_iter()
+            .map(|v| v * scale)
+            .collect()
+    };
     let norm_h = cpu_ref::pseudo_random(hidden, 80);
-    let wq_h = cpu_ref::pseudo_random(hidden * hidden, 81);
-    let wk_h = cpu_ref::pseudo_random(kv_dim * hidden, 82);
-    let wv_h = cpu_ref::pseudo_random(kv_dim * hidden, 83);
-    let wo_h = cpu_ref::pseudo_random(hidden * hidden, 84);
+    let wq_h = scaled(hidden * hidden, 81, qk);
+    let wk_h = scaled(kv_dim * hidden, 82, qk);
+    let wv_h = scaled(kv_dim * hidden, 83, vo);
+    let wo_h = scaled(hidden * hidden, 84, vo);
+    let matrix = |rows: usize, cols: usize, data: &[f32]| {
+        Tensor::from_f32(&device, TensorShape::matrix(rows as u32, cols as u32), data).unwrap()
+    };
     let norm = Tensor::from_f32(&device, TensorShape::vector(hidden as u32), &norm_h).unwrap();
-    let wq = Tensor::from_f32(
-        &device,
-        TensorShape::matrix(hidden as u32, hidden as u32),
-        &wq_h,
-    )
-    .unwrap();
-    let wk = Tensor::from_f32(
-        &device,
-        TensorShape::matrix(kv_dim as u32, hidden as u32),
-        &wk_h,
-    )
-    .unwrap();
-    let wv = Tensor::from_f32(
-        &device,
-        TensorShape::matrix(kv_dim as u32, hidden as u32),
-        &wv_h,
-    )
-    .unwrap();
-    let wo = Tensor::from_f32(
-        &device,
-        TensorShape::matrix(hidden as u32, hidden as u32),
-        &wo_h,
-    )
-    .unwrap();
+    let wq = matrix(hidden, hidden, &wq_h);
+    let wk = matrix(kv_dim, hidden, &wk_h);
+    let wv = matrix(kv_dim, hidden, &wv_h);
+    let wo = matrix(hidden, hidden, &wo_h);
     let mut x_host = cpu_ref::pseudo_random(hidden, 85);
     let x = Tensor::from_f32(&device, TensorShape::vector(hidden as u32), &x_host).unwrap();
     let mut key = vec![0.0_f32; seq as usize * kv_dim];
@@ -88,7 +85,7 @@ fn fused_attention_block_norm_matches_cpu_reference() {
         value: wv.view(),
         output: wo.view(),
     };
-    for pos in [0u32, 9] {
+    for &pos in positions {
         let step = step_buf(&device, 1, pos);
         let mut scheme = Scheme::new(&ctx);
         configure_inference_scheme(&mut scheme);
@@ -116,13 +113,46 @@ fn fused_attention_block_norm_matches_cpu_reference() {
             head,
             pos,
             eps,
+            theta,
         );
         cpu_ref::assert_close(
-            &format!("fused attention pos {pos}"),
+            &format!("fused attention {q_heads}q/{kv_heads}kv pos {pos}"),
             &read_f32(&mut scheme, x.buffer()),
             &x_host,
         );
     }
+}
+
+#[test]
+fn fused_attention_block_norm_matches_cpu_reference() {
+    // 0.1 is large next to mean(x²), so a constructor that drops eps fails.
+    assert_fused_attention_matches_reference(
+        2,
+        1,
+        4,
+        16,
+        0.1,
+        DEFAULT_ROPE_THETA,
+        [1.0, 1.0],
+        &[0, 9],
+    );
+}
+
+/// SmolLM2-135M's grouped-query attention (9 query heads over 3 kv heads of 64,
+/// RoPE base 100000) under fusion.
+#[test]
+fn fused_grouped_query_attention_matches_cpu_reference() {
+    let positions: Vec<u32> = (0..24).collect();
+    assert_fused_attention_matches_reference(
+        9,
+        3,
+        64,
+        24,
+        DEFAULT_RMS_EPS,
+        100_000.0,
+        [0.125, 1.0 / 24.0],
+        &positions,
+    );
 }
 
 #[test]
