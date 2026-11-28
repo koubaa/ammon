@@ -59,7 +59,7 @@ fn mapped_bf16_matvec_matches_promotion() {
     let linear = Linear::new(&device).unwrap();
     let mut scheme = Scheme::new(&ctx);
     linear
-        .record_bf16(&mut scheme, uploaded.view(), x.view(), out.view())
+        .record(&mut scheme, uploaded.view(), x.view(), out.view())
         .unwrap();
     let got = read_f32(&mut scheme, out.buffer());
     assert_eq!(got, vec![3.0, 8.0]);

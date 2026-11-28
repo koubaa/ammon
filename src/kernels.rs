@@ -52,6 +52,30 @@ fn embed(
     }
 }
 
+/// Gather one row of a packed BF16 `[vocab, dim]` table into `x`, widened to f32.
+///
+/// `table` is the table's buffer as words. `base` is the table's first element, in
+/// BF16 elements, so the table may start in either half of a word.
+#[goldy::compute(workgroup_size = [256, 1, 1])]
+fn embed_bf16(
+    table: &[u32],
+    step: &[DecodeStep],
+    #[tensor(shape = [dim])] x: goldy::gpu::TensorWrite<f32>,
+    base: u32,
+) {
+    let i = goldy::gpu::global_id().x;
+    if i < x.len() {
+        let token = step[0].token;
+        let e = base + token * x.len() + i;
+        let word = table[e >> 1];
+        let mut half = word & 65535u32;
+        if (e & 1u32) != 0u32 {
+            half = word >> 16;
+        }
+        x[i] = goldy::gpu::as_f32(half << 16);
+    }
+}
+
 /// Position-strided serial GEMV: `[n] × [d, n] -> [seq, d]` at `step.position`.
 ///
 /// The decode path does not use this. `wk` / `wv` are semantic matmuls into scratch,
@@ -612,6 +636,7 @@ pub use attention_combine::Kernel as AttentionCombineKernel;
 pub use attention_partial::Kernel as AttentionPartialKernel;
 pub use cache_store::Kernel as CacheStoreKernel;
 pub use embed::Kernel as EmbedKernel;
+pub use embed_bf16::Kernel as EmbedBf16Kernel;
 pub use gemv::Kernel as GemvKernel;
 pub use rmsnorm::Kernel as RmsnormKernel;
 pub use rmsnorm_inplace::Kernel as RmsnormInplaceKernel;
@@ -659,6 +684,28 @@ impl TensorKernels {
     ) -> Result<(), goldy::GoldyError> {
         let label = label.into();
         self.ops.recorder(scheme).matmul_into(&label, a, b, out)
+    }
+
+    /// `out = weight @ x` for an F32 or BF16 `weight`. A BF16 weight stays packed;
+    /// each element is promoted inside the dot.
+    pub fn linear_into(
+        &self,
+        scheme: &mut goldy::Scheme,
+        label: impl Into<String>,
+        weight: goldy::TensorView<'_>,
+        x: goldy::TensorView<'_>,
+        out: goldy::TensorView<'_>,
+    ) -> Result<(), goldy::GoldyError> {
+        let label = label.into();
+        let mut rec = self.ops.recorder(scheme);
+        match weight.dtype() {
+            goldy::TensorDType::F32 => rec.matmul_into(&label, weight, x, out),
+            goldy::TensorDType::BF16 => rec.matmul_bf16_into(&label, weight, x, out),
+            other => Err(goldy::GoldyError::Validation(format!(
+                "{label}: weight dtype {} is not F32 or BF16",
+                other.name()
+            ))),
+        }
     }
 
     /// Records Goldy tensor operations into `scheme`.

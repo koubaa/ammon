@@ -11,7 +11,8 @@ use goldy::{
 };
 use std::sync::Arc;
 
-/// Pre-norm causal attention block weights.
+/// Pre-norm causal attention block weights. Each projection is F32 or packed BF16,
+/// independently; `norm` is F32.
 #[derive(Clone, Copy)]
 pub struct CausalAttentionBlockWeights<'a> {
     pub norm: TensorView<'a>,
@@ -21,7 +22,8 @@ pub struct CausalAttentionBlockWeights<'a> {
     pub output: TensorView<'a>,
 }
 
-/// Pre-norm SwiGLU block weights.
+/// Pre-norm SwiGLU block weights. Each projection is F32 or packed BF16,
+/// independently; `norm` is F32.
 #[derive(Clone, Copy)]
 pub struct SwiGluBlockWeights<'a> {
     pub norm: TensorView<'a>,
@@ -144,7 +146,9 @@ impl StateTensor {
 pub use crate::depth::DEPTH_RMS_EPS;
 pub use crate::kernels::{DEFAULT_RMS_EPS, DEFAULT_ROPE_THETA};
 
-/// Token embedding table gather. No decode scratch.
+/// Token embedding gather from an F32 or packed BF16 `[vocab, dim]` table, widened
+/// to f32 in `x`. A BF16 table may be the same view a tied output head multiplies by.
+/// No decode scratch.
 pub struct Embedding {
     blocks: Arc<Blocks>,
 }
@@ -288,6 +292,8 @@ impl Linear {
         })
     }
 
+    /// `out = weight @ x` for an F32 or BF16 `[rows, k]` weight. A BF16 weight is
+    /// not expanded; the matvec promotes each element inside the dot.
     pub fn record(
         &self,
         scheme: &mut Scheme,
@@ -296,19 +302,6 @@ impl Linear {
         out: TensorView<'_>,
     ) -> Result<(), GoldyError> {
         self.blocks.record_linear(scheme, "linear", weight, x, out)
-    }
-
-    /// `out = weight @ x` for a packed BF16 `[rows, k]` weight. The weight is
-    /// not expanded; the matvec promotes each element inside the dot.
-    pub fn record_bf16(
-        &self,
-        scheme: &mut Scheme,
-        weight: TensorView<'_>,
-        x: TensorView<'_>,
-        out: TensorView<'_>,
-    ) -> Result<(), GoldyError> {
-        self.blocks
-            .record_linear_bf16(scheme, "linear_bf16", weight, x, out)
     }
 }
 
@@ -1799,8 +1792,9 @@ impl DecodeMoe {
 
         self.blocks.record_zero(scheme, "moe_out", out)?;
         match router {
-            RouterWeight::F32(weight) => self.linear.record(scheme, weight, x, logits)?,
-            RouterWeight::Bf16(weight) => self.linear.record_bf16(scheme, weight, x, logits)?,
+            RouterWeight::F32(weight) | RouterWeight::Bf16(weight) => {
+                self.linear.record(scheme, weight, x, logits)?
+            }
         }
         self.blocks
             .record_moe_topk(scheme, logits, bias, ids, weights, self.route_scale)?;
