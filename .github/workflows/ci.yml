@@ -4,8 +4,9 @@
 # as siblings. GPU tests are not optional: the job fails if lavapipe is missing
 # or does not advertise Vulkan 1.4.
 #
-# GOLDY_REF is the goldy checkout: main 2890ee3a, after #381 (BF16 product
-# views at any offset), #380 and #382.
+# GOLDY_REF is the goldy checkout: main 4a81030d, after #399 (shared fused
+# reductions computed once per workgroup; the CPU-device fusion gate
+# removed; scratch fenced between shared reductions).
 # Indexed GEMV reads the slab in place, and a unit softcap is one tanh
 # inside goldy. Retained command buffers keep their own frame-table rows.
 
@@ -20,7 +21,7 @@ on:
     types: [goldy_main]
 
 env:
-  GOLDY_REF: 2890ee3afdc39a87c1b0dd80cecc3805c25ad260
+  GOLDY_REF: 4a81030db08f8ff29bc8cb862aab1004734d0b36
 
 jobs:
   test:
